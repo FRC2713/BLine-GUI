@@ -26,13 +26,17 @@ from PySide6.QtCore import QPoint, QSize, QTimer, QEvent
 import math
 import os
 import copy
+import json
+import shutil
 
 from ..sidebar import Sidebar
+from ..paths_panel import PathsPanel
 from ..sidebar.utils import clamp_from_metadata
 from models.path_model import TranslationTarget, RotationTarget, Waypoint, Path, EventTrigger
 from ..canvas import CanvasView, FIELD_LENGTH_METERS, FIELD_WIDTH_METERS
 from typing import Tuple, Optional
 from utils.project_manager import ProjectManager
+from utils.project_io import deserialize_path
 from utils.undo_system import UndoRedoManager, PathCommand, ConfigCommand
 from ..config_dialog import ConfigDialog
 from .autosave import AutosaveController
@@ -77,7 +81,23 @@ class MainWindow(WindowEventMixin, QMainWindow):
         except Exception:
             pass
 
-        # Canvas (left)
+        # Paths panel (left)
+        self.paths_panel = PathsPanel()
+        layout.addWidget(self.paths_panel)
+
+        # Thin vertical divider between paths panel and canvas
+        try:
+            divider = QFrame()
+            divider.setObjectName("pathsPanelDivider")
+            divider.setFrameShape(QFrame.NoFrame)
+            divider.setFixedWidth(1)
+            divider.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+            divider.setStyleSheet("QFrame#pathsPanelDivider { background-color: #3b3b3b; }")
+            layout.addWidget(divider)
+        except Exception:
+            pass
+
+        # Canvas (middle)
         # Initialize canvas with default robot dims; will update after config load
         self.canvas = CanvasView()
         layout.addWidget(self.canvas, stretch=3)  # Wider
@@ -104,6 +124,12 @@ class MainWindow(WindowEventMixin, QMainWindow):
         # self.canvas.set_undo_redo_manager(self.undo_manager)
         self.sidebar.set_path(self.path)
         layout.addWidget(self.sidebar, stretch=1)  # Narrower
+        self.paths_panel.pathSelected.connect(self._load_path_file)
+        self.paths_panel.pathVisibilityChanged.connect(self._on_path_visibility_changed)
+        self.paths_panel.createPathRequested.connect(self._action_create_new_path)
+        self.paths_panel.renamePathRequested.connect(self._rename_path_file)
+        self.paths_panel.deletePathRequested.connect(self._delete_single_path_file)
+        self.paths_panel.duplicatePathRequested.connect(self._duplicate_path_file)
 
         # Initialize canvas with path
         self.canvas.set_path(self.path)
@@ -707,10 +733,163 @@ class MainWindow(WindowEventMixin, QMainWindow):
         p = self.project_manager.load_path(filename)
         if p is None:
             return
+        self.canvas.remove_ghost_path(filename)
+        self.paths_panel.set_path_visibility(filename, False)
         self._set_path_model(p)
         # Update the current path display after loading a path
         self._update_current_path_display()
         self.canvas.request_simulation_rebuild()
+
+    def _load_path_for_preview(self, filename: str) -> Optional[Path]:
+        paths_dir = self.project_manager.get_paths_dir()
+        if not paths_dir:
+            return None
+        filepath = os.path.join(paths_dir, filename)
+        if not os.path.isfile(filepath):
+            return None
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return deserialize_path(data, self.project_manager.get_default_optional_value)
+        except Exception:
+            return None
+
+    def _on_path_visibility_changed(self, filename: str, visible: bool):
+        if not filename:
+            return
+        if filename == self.project_manager.current_path_file:
+            self.paths_panel.set_path_visibility(filename, False)
+            self.canvas.remove_ghost_path(filename)
+            return
+        if visible:
+            preview_path = self._load_path_for_preview(filename)
+            if preview_path is None:
+                self.paths_panel.set_path_visibility(filename, False)
+                self.canvas.remove_ghost_path(filename)
+                return
+            self.canvas.add_ghost_path(filename, preview_path)
+            return
+        self.canvas.remove_ghost_path(filename)
+
+    def _refresh_path_ui_state(self):
+        try:
+            self._update_current_path_display()
+        except Exception:
+            pass
+        try:
+            self._populate_load_path_menu()
+        except Exception:
+            pass
+        try:
+            self._populate_recent_projects()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "menuBar"):
+                self.menuBar().update()
+        except Exception:
+            pass
+
+    def _rename_path_file(self, old_filename: str, new_base_name: str):
+        if not self.project_manager.has_valid_project():
+            return
+        if not old_filename:
+            return
+        new_name = (new_base_name or "").strip()
+        if not new_name:
+            return
+        if not new_name.endswith(".json"):
+            new_name += ".json"
+        if new_name == old_filename:
+            return
+
+        paths_dir = self.project_manager.get_paths_dir()
+        if not paths_dir:
+            return
+        old_path = os.path.join(paths_dir, old_filename)
+        new_path = os.path.join(paths_dir, new_name)
+        if os.path.exists(new_path):
+            QMessageBox.warning(
+                self,
+                "File Exists",
+                f"A path named '{new_name}' already exists. Please choose a different name.",
+            )
+            return
+        try:
+            os.rename(old_path, new_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Rename Failed", f"Failed to rename path: {str(e)}")
+            return
+
+        self.canvas.remove_ghost_path(old_filename)
+        self.paths_panel.set_path_visibility(old_filename, False)
+
+        if self.project_manager.current_path_file == old_filename:
+            self.project_manager.current_path_file = new_name
+            self.project_manager.settings.setValue(self.project_manager.KEY_LAST_PATH_FILE, new_name)
+
+        self._refresh_path_ui_state()
+
+    def _delete_single_path_file(self, filename: str):
+        if not self.project_manager.has_valid_project():
+            return
+        if not filename:
+            return
+        current_path_deleted = filename == self.project_manager.current_path_file
+
+        msg = f"Are you sure you want to delete '{filename}'?"
+        if current_path_deleted:
+            msg += "\n\nThis will close the currently open path."
+        reply = QMessageBox.question(
+            self,
+            "Confirm Deletion",
+            msg,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        deleted = self.project_manager.delete_path(filename)
+        if not deleted:
+            QMessageBox.critical(self, "Delete Failed", f"Failed to delete '{filename}'.")
+            return
+
+        self.canvas.remove_ghost_path(filename)
+        self.paths_panel.set_path_visibility(filename, False)
+
+        if current_path_deleted:
+            self._handle_current_path_deleted()
+        self._refresh_path_ui_state()
+
+    def _duplicate_path_file(self, filename: str):
+        if not self.project_manager.has_valid_project():
+            return
+        if not filename:
+            return
+        paths_dir = self.project_manager.get_paths_dir()
+        if not paths_dir:
+            return
+
+        src_path = os.path.join(paths_dir, filename)
+        if not os.path.isfile(src_path):
+            return
+
+        stem = filename[:-5] if filename.endswith(".json") else filename
+        ext = ".json"
+        candidate = f"{stem}_copy{ext}"
+        suffix = 2
+        while os.path.exists(os.path.join(paths_dir, candidate)):
+            candidate = f"{stem}_copy{suffix}{ext}"
+            suffix += 1
+        dst_path = os.path.join(paths_dir, candidate)
+        try:
+            shutil.copy2(src_path, dst_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Duplicate Failed", f"Failed to duplicate path: {str(e)}")
+            return
+
+        self._refresh_path_ui_state()
 
     def _action_save_as(self):
         if not self.project_manager.get_paths_dir():
@@ -837,48 +1016,7 @@ class MainWindow(WindowEventMixin, QMainWindow):
         )
 
         if ok and new_filename:
-            # Add .json extension if not present
-            if not new_filename.endswith(".json"):
-                new_filename += ".json"
-
-            # Check if new filename already exists
-            if new_filename != self.project_manager.current_path_file:
-                if os.path.exists(
-                    os.path.join(self.project_manager.project_dir, "paths", new_filename)
-                ):
-                    QMessageBox.warning(
-                        self,
-                        "File Exists",
-                        f"A path named '{new_filename}' already exists. Please choose a different name.",
-                    )
-                    return
-
-                # Rename the file
-                try:
-                    old_path = os.path.join(
-                        self.project_manager.project_dir,
-                        "paths",
-                        self.project_manager.current_path_file,
-                    )
-                    new_path = os.path.join(self.project_manager.project_dir, "paths", new_filename)
-                    os.rename(old_path, new_path)
-
-                    # Update the project manager's current path file
-                    self.project_manager.current_path_file = new_filename
-                    self.project_manager.settings.setValue(
-                        self.project_manager.KEY_LAST_PATH_FILE, new_filename
-                    )
-
-                    # Update the UI
-                    self._update_current_path_display()
-                    self._populate_load_path_menu()
-
-                    QMessageBox.information(
-                        self, "Path Renamed", f"Successfully renamed to '{new_filename}'"
-                    )
-
-                except Exception as e:
-                    QMessageBox.critical(self, "Rename Failed", f"Failed to rename path: {str(e)}")
+            self._rename_path_file(self.project_manager.current_path_file, new_filename)
 
     def _delete_paths_from_dialog(self, checkboxes: dict, dialog: QDialog):
         """Delete the selected paths from the dialog after confirmation"""
@@ -1071,6 +1209,10 @@ class MainWindow(WindowEventMixin, QMainWindow):
         self.path = path
         self.sidebar.set_path(self.path)
         self.canvas.set_path(self.path)
+        current_file = self.project_manager.current_path_file
+        if current_file:
+            self.canvas.remove_ghost_path(current_file)
+            self.paths_panel.set_path_visibility(current_file, False)
         # Update the current path display
         self._update_current_path_display()
         # Only autosave if this is a new path being created, not when loading existing paths
@@ -1080,6 +1222,9 @@ class MainWindow(WindowEventMixin, QMainWindow):
 
     def _update_current_path_display(self):
         """Update the current path display in the menu, window title, and status bar"""
+        if hasattr(self, "paths_panel"):
+            self.paths_panel.refresh(self.project_manager)
+
         if hasattr(self, "action_current_path"):
             if self.project_manager.has_valid_project() and self.project_manager.current_path_file:
                 # Show the current path filename

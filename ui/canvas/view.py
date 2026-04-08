@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QGraphicsScene,
     QGraphicsPixmapItem,
+    QGraphicsEllipseItem,
+    QGraphicsRectItem,
     QGraphicsLineItem,
     QFrame,
 )
@@ -35,6 +37,7 @@ from .constants import (
     FIELD_WIDTH_METERS,
     FIELD_OFFSET_M,
     CONNECT_LINE_THICKNESS_M,
+    OUTLINE_THIN_M,
     HANDLE_DISTANCE_M,
     HANDLE_RADIUS_M,
     ELEMENT_RECT_WIDTH_M,
@@ -51,6 +54,7 @@ from .constants import (
     SELECTION_PULSE_MAX_ALPHA,
     SELECTION_PULSE_WIDTH_SCALE_MIN,
     SELECTION_PULSE_WIDTH_SCALE_MAX,
+    KEYBOARD_NUDGE_STEP_M,
 )
 from .items.elements import (
     CircleElementItem,
@@ -137,6 +141,7 @@ class CanvasView(QGraphicsView):
         self.graphics_scene.setSceneRect(0, 0, FIELD_LENGTH_METERS, FIELD_WIDTH_METERS)
         self._field_pixmap_item: Optional[QGraphicsPixmapItem] = None
         self._path: Optional[Path] = None
+        self._ghost_items: Dict[str, List[QGraphicsItem]] = {}
         self._items: List[Tuple[str, RectElementItem, Optional[RotationHandle]]] = []
         self._connect_lines: List[QGraphicsLineItem] = []
         self._handoff_visualizers: List[Optional[HandoffRadiusVisualizer]] = []
@@ -234,6 +239,189 @@ class CanvasView(QGraphicsView):
         if self._path:
             self._reproject_rotation_items_in_scene()
         self.request_simulation_rebuild()
+
+    def add_ghost_path(self, filename: str, path: Path):
+        if not filename:
+            return
+        self.remove_ghost_path(filename)
+        if path is None:
+            return
+
+        ghost_scene_items: List[QGraphicsItem] = []
+        alpha = 90
+        translation_color = QColor("#3aa3ff")
+        translation_color.setAlpha(alpha)
+        rotation_color = QColor("#50c878")
+        rotation_color.setAlpha(alpha)
+        waypoint_color = QColor("#ff7f3a")
+        waypoint_color.setAlpha(alpha)
+        event_color = QColor("#ffd54d")
+        event_color.setAlpha(alpha)
+        connect_color = QColor("#cccccc")
+        connect_color.setAlpha(alpha)
+
+        positions_model: List[Tuple[float, float]] = []
+        for i, element in enumerate(path.path_elements):
+            positions_model.append(self._ghost_position_for_index(path, i, element))
+
+        for i, element in enumerate(path.path_elements):
+            x_m, y_m = positions_model[i]
+            scene_pos = self._scene_from_model(x_m, y_m)
+            item: Optional[QGraphicsItem] = None
+
+            if isinstance(element, TranslationTarget):
+                circle = QGraphicsEllipseItem(
+                    -ELEMENT_RECT_HEIGHT_M * 0.2,
+                    -ELEMENT_RECT_HEIGHT_M * 0.2,
+                    ELEMENT_RECT_HEIGHT_M * 0.4,
+                    ELEMENT_RECT_HEIGHT_M * 0.4,
+                )
+                circle.setPos(scene_pos)
+                circle.setPen(QPen(translation_color, OUTLINE_THIN_M))
+                circle.setBrush(QBrush(translation_color))
+                item = circle
+            elif isinstance(element, (RotationTarget, Waypoint)):
+                rw = float(self.robot_length_m)
+                rh = float(self.robot_width_m)
+                rect = QGraphicsRectItem(-(rw * 0.5), -(rh * 0.5), rw, rh)
+                rect.setPos(scene_pos)
+                color = waypoint_color if isinstance(element, Waypoint) else rotation_color
+                rect.setPen(QPen(color, OUTLINE_THIN_M))
+                rect.setBrush(Qt.NoBrush)
+                rect.setRotation(math.degrees(-self._ghost_rotation_for_element(element)))
+                item = rect
+            elif isinstance(element, EventTrigger):
+                length_m = max(0.2, float(self.robot_width_m) * 0.6)
+                half = length_m * 0.5
+                line = QGraphicsLineItem(-half, 0.0, half, 0.0)
+                line.setPos(scene_pos)
+                line.setPen(QPen(event_color, OUTLINE_THIN_M))
+                line.setRotation(math.degrees(-self._ghost_event_trigger_angle(path, i)))
+                item = line
+
+            if item is None:
+                continue
+
+            item.setZValue(3)
+            item.setOpacity(0.3)
+            item.setAcceptedMouseButtons(Qt.NoButton)
+            item.setFlag(QGraphicsItem.ItemIsMovable, False)
+            item.setFlag(QGraphicsItem.ItemIsSelectable, False)
+            item.setFlag(QGraphicsItem.ItemSendsGeometryChanges, False)
+            self.graphics_scene.addItem(item)
+            ghost_scene_items.append(item)
+
+        for i in range(len(positions_model) - 1):
+            a_s = self._scene_from_model(*positions_model[i])
+            b_s = self._scene_from_model(*positions_model[i + 1])
+            line = QGraphicsLineItem(a_s.x(), a_s.y(), b_s.x(), b_s.y())
+            line.setPen(QPen(connect_color, CONNECT_LINE_THICKNESS_M))
+            line.setZValue(2)
+            line.setOpacity(0.3)
+            line.setAcceptedMouseButtons(Qt.NoButton)
+            self.graphics_scene.addItem(line)
+            ghost_scene_items.append(line)
+
+        self._ghost_items[filename] = ghost_scene_items
+
+    def remove_ghost_path(self, filename: str):
+        if not filename:
+            return
+        items = self._ghost_items.pop(filename, [])
+        for item in items:
+            try:
+                if item and item.scene() is not None:
+                    self.graphics_scene.removeItem(item)
+            except Exception:
+                continue
+
+    def clear_ghost_paths(self):
+        for filename in list(self._ghost_items.keys()):
+            self.remove_ghost_path(filename)
+
+    def _ghost_position_for_index(
+        self, path: Path, index: int, element: PathElement
+    ) -> Tuple[float, float]:
+        if isinstance(element, TranslationTarget):
+            return float(element.x_meters), float(element.y_meters)
+        if isinstance(element, Waypoint):
+            return (
+                float(element.translation_target.x_meters),
+                float(element.translation_target.y_meters),
+            )
+        if isinstance(element, (RotationTarget, EventTrigger)):
+            prev_pos = None
+            for j in range(index - 1, -1, -1):
+                prev = path.path_elements[j]
+                if isinstance(prev, TranslationTarget):
+                    prev_pos = (float(prev.x_meters), float(prev.y_meters))
+                    break
+                if isinstance(prev, Waypoint):
+                    prev_pos = (
+                        float(prev.translation_target.x_meters),
+                        float(prev.translation_target.y_meters),
+                    )
+                    break
+            next_pos = None
+            for j in range(index + 1, len(path.path_elements)):
+                nxt = path.path_elements[j]
+                if isinstance(nxt, TranslationTarget):
+                    next_pos = (float(nxt.x_meters), float(nxt.y_meters))
+                    break
+                if isinstance(nxt, Waypoint):
+                    next_pos = (
+                        float(nxt.translation_target.x_meters),
+                        float(nxt.translation_target.y_meters),
+                    )
+                    break
+            if prev_pos is None or next_pos is None:
+                return 0.0, 0.0
+            ax, ay = prev_pos
+            bx, by = next_pos
+            t = max(0.0, min(1.0, float(getattr(element, "t_ratio", 0.0))))
+            return ax + t * (bx - ax), ay + t * (by - ay)
+        return 0.0, 0.0
+
+    def _ghost_rotation_for_element(self, element: PathElement) -> float:
+        if isinstance(element, RotationTarget):
+            return float(element.rotation_radians)
+        if isinstance(element, Waypoint):
+            return float(element.rotation_target.rotation_radians)
+        return 0.0
+
+    def _ghost_event_trigger_angle(self, path: Path, index: int) -> float:
+        element = path.path_elements[index]
+        if not isinstance(element, EventTrigger):
+            return 0.0
+        prev_pos = None
+        for j in range(index - 1, -1, -1):
+            prev = path.path_elements[j]
+            if isinstance(prev, TranslationTarget):
+                prev_pos = (float(prev.x_meters), float(prev.y_meters))
+                break
+            if isinstance(prev, Waypoint):
+                prev_pos = (
+                    float(prev.translation_target.x_meters),
+                    float(prev.translation_target.y_meters),
+                )
+                break
+        next_pos = None
+        for j in range(index + 1, len(path.path_elements)):
+            nxt = path.path_elements[j]
+            if isinstance(nxt, TranslationTarget):
+                next_pos = (float(nxt.x_meters), float(nxt.y_meters))
+                break
+            if isinstance(nxt, Waypoint):
+                next_pos = (
+                    float(nxt.translation_target.x_meters),
+                    float(nxt.translation_target.y_meters),
+                )
+                break
+        if prev_pos is None or next_pos is None:
+            return 0.0
+        ax, ay = prev_pos
+        bx, by = next_pos
+        return math.atan2(by - ay, bx - ax) + (math.pi / 2.0)
 
     @staticmethod
     def _coerce_bool(value: Any, fallback: bool = False) -> bool:
@@ -1667,12 +1855,79 @@ class CanvasView(QGraphicsView):
     # -------- Keyboard & mouse --------
     def keyPressEvent(self, event):
         try:
+            key = event.key()
+            modifiers = event.modifiers()
             if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
                 self.deleteSelectedRequested.emit()
                 event.accept()
                 return
             if event.key() == Qt.Key_Space:
                 self._toggle_play_pause()
+                event.accept()
+                return
+            try:
+                selected_items = self.graphics_scene.selectedItems()
+            except Exception:
+                selected_items = []
+            selected_index = None
+            selected_kind = None
+            selected_graphics_item = None
+            if selected_items:
+                selected_item = selected_items[0]
+                for i, (kind, item, _handle) in enumerate(self._items):
+                    if item is selected_item:
+                        selected_index = i
+                        selected_kind = kind
+                        selected_graphics_item = item
+                        break
+            if (
+                key in (Qt.Key_Left, Qt.Key_Right)
+                and (modifiers & Qt.ShiftModifier)
+                and selected_index is not None
+                and selected_kind == "waypoint"
+                and selected_graphics_item is not None
+            ):
+                snap_step_deg = 5.0
+                eps = 1e-9
+                current_angle_deg = math.degrees(
+                    float(getattr(selected_graphics_item, "_angle_radians", 0.0))
+                )
+                if key == Qt.Key_Left:
+                    snapped_angle_deg = (
+                        math.floor((current_angle_deg + eps) / snap_step_deg) + 1.0
+                    ) * snap_step_deg
+                else:
+                    snapped_angle_deg = (
+                        math.ceil((current_angle_deg - eps) / snap_step_deg) - 1.0
+                    ) * snap_step_deg
+                snapped_angle_rad = math.radians(float(snapped_angle_deg))
+                self.elementSelected.emit(int(selected_index))
+                self._on_item_live_rotated(int(selected_index), snapped_angle_rad)
+                self.rotationDragFinished.emit(int(selected_index))
+                event.accept()
+                return
+            key_to_delta = {
+                Qt.Key_Left: (-KEYBOARD_NUDGE_STEP_M, 0.0),
+                Qt.Key_Right: (KEYBOARD_NUDGE_STEP_M, 0.0),
+                Qt.Key_Up: (0.0, -KEYBOARD_NUDGE_STEP_M),
+                Qt.Key_Down: (0.0, KEYBOARD_NUDGE_STEP_M),
+            }
+            if key in key_to_delta:
+                if selected_index is None or selected_graphics_item is None:
+                    return super().keyPressEvent(event)
+                dx, dy = key_to_delta[key]
+                self._on_item_pressed(selected_index)
+                try:
+                    current_x = float(selected_graphics_item.pos().x())
+                    current_y = float(selected_graphics_item.pos().y())
+                    next_x = current_x + float(dx)
+                    next_y = current_y + float(dy)
+                    constrained_x, constrained_y = self._constrain_scene_coords_for_index(
+                        selected_index, next_x, next_y
+                    )
+                    selected_graphics_item.setPos(float(constrained_x), float(constrained_y))
+                finally:
+                    self._on_item_released(selected_index)
                 event.accept()
                 return
         except Exception:

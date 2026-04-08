@@ -33,6 +33,10 @@ from ..constants import (
     SELECTION_RECT_OUTLINE_PADDING_M,
     SELECTION_EVENT_LINE_WIDTH_M,
     SELECTION_PULSE_WIDTH_SCALE_MAX,
+    DRAG_HANDLE_RADIUS_M,
+    DRAG_HANDLE_BORDER_WIDTH_M,
+    DRAG_HANDLE_FILL_COLOR,
+    DRAG_HANDLE_BORDER_COLOR,
 )
 from models.path_model import Waypoint, TranslationTarget
 
@@ -61,6 +65,24 @@ def _apply_rotation_dash_style(pen: QPen) -> QPen:
     pen.setJoinStyle(Qt.MiterJoin)
     pen.setCosmetic(False)
     return pen
+
+
+def _drag_handle_margin() -> float:
+    return DRAG_HANDLE_RADIUS_M + (DRAG_HANDLE_BORDER_WIDTH_M * 0.5)
+
+
+def _paint_drag_handle(painter, cx: float, cy: float):
+    fill = QColor(DRAG_HANDLE_FILL_COLOR)
+    border = QColor(DRAG_HANDLE_BORDER_COLOR)
+    pen = QPen(border, DRAG_HANDLE_BORDER_WIDTH_M)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    pen.setCosmetic(False)
+    painter.setPen(pen)
+    painter.setBrush(QBrush(fill))
+    painter.drawEllipse(
+        QPointF(float(cx), float(cy)), float(DRAG_HANDLE_RADIUS_M), float(DRAG_HANDLE_RADIUS_M)
+    )
 
 
 class CircleElementItem(QGraphicsEllipseItem):
@@ -127,6 +149,7 @@ class CircleElementItem(QGraphicsEllipseItem):
     def boundingRect(self):
         base_rect = super().boundingRect()
         margin = _highlight_margin(SELECTION_CIRCLE_RING_PADDING_M, SELECTION_CIRCLE_RING_WIDTH_M)
+        margin = max(margin, _drag_handle_margin())
         return base_rect.adjusted(-margin, -margin, margin, margin)
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value):
@@ -195,6 +218,7 @@ class CircleElementItem(QGraphicsEllipseItem):
             painter.setPen(selection_pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawEllipse(ring_rect)
+            _paint_drag_handle(painter, 0.0, 0.0)
         except Exception:
             pass
         finally:
@@ -304,6 +328,7 @@ class RectElementItem(QGraphicsRectItem):
     def boundingRect(self):
         base_rect = super().boundingRect()
         margin = _highlight_margin(SELECTION_RECT_OUTLINE_PADDING_M, SELECTION_RECT_OUTLINE_WIDTH_M)
+        margin = max(margin, _drag_handle_margin())
         return base_rect.adjusted(-margin, -margin, margin, margin)
 
     def set_protrusion_visual(self, *, enabled: bool, shown: bool, side: str, distance_m: float):
@@ -454,6 +479,7 @@ class RectElementItem(QGraphicsRectItem):
             painter.setPen(selection_pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(selection_rect)
+            _paint_drag_handle(painter, 0.0, 0.0)
         except Exception:
             pass
         finally:
@@ -579,6 +605,7 @@ class EventTriggerItem(QGraphicsLineItem):
     def boundingRect(self):
         base_rect = super().boundingRect()
         margin = _highlight_margin(0.0, SELECTION_EVENT_LINE_WIDTH_M)
+        margin = max(margin, _drag_handle_margin())
         return base_rect.adjusted(-margin, -margin, margin, margin)
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value):
@@ -642,6 +669,7 @@ class EventTriggerItem(QGraphicsLineItem):
             painter.setPen(selection_pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawLine(self.line())
+            _paint_drag_handle(painter, 0.0, 0.0)
         except Exception:
             pass
         finally:
@@ -665,6 +693,7 @@ class RotationHandle(QGraphicsEllipseItem):
         self.center_item = parent_center_item
         self.handle_distance_m = handle_distance_m
         self.handle_radius_m = handle_radius_m
+        self._color = QColor(color)
         self._dragging: bool = False
         self._syncing: bool = False
         # Make the handle invisible but still interactive: fully transparent fill, no pen
@@ -753,6 +782,29 @@ class RotationHandle(QGraphicsEllipseItem):
             pass
         self._dragging = False
         super().mouseReleaseEvent(event)
+
+    def paint(self, painter, option, widget=None):  # noqa: D401
+        super().paint(painter, option, widget)
+        if not self.center_item.isSelected():
+            return
+        try:
+            painter.save()
+            fill = QColor(self._color)
+            fill.setAlpha(220)
+            pen = QPen(QColor("#ffffff"), DRAG_HANDLE_BORDER_WIDTH_M)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            pen.setCosmetic(False)
+            painter.setPen(pen)
+            painter.setBrush(QBrush(fill))
+            painter.drawEllipse(self.rect())
+        except Exception:
+            pass
+        finally:
+            try:
+                painter.restore()
+            except Exception:
+                pass
 
 
 class HandoffRadiusVisualizer(QGraphicsEllipseItem):
